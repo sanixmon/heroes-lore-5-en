@@ -1,5 +1,6 @@
 #include "gles_bridge.h"
 #include "arm32_native_engine.h"
+#include "hl5_perf_diagnostics.h"
 #include <dlfcn.h>
 #include <cstdio>
 #include <cstring>
@@ -113,9 +114,58 @@ bool GlesBridge::initialize() {
     return true;
 }
 
+void GlesBridge::invalidate_state_cache() {
+    clear_color_set_ = false;
+    last_applied_vx_ = -1;
+    last_applied_vy_ = -1;
+    last_applied_vw_ = -1;
+    last_applied_vh_ = -1;
+    current_bound_target_ = 0;
+    current_bound_texture_ = 0;
+}
+
 void GlesBridge::reset_diagnostics() {
     diag_ = GlesDiagnostics{};
+    invalidate_state_cache();
 }
+
+static inline size_t compute_gles_pixel_bytes(int32_t width, int32_t height, uint32_t format, uint32_t type) {
+    if (width <= 0 || height <= 0) return 0;
+    size_t bpp = 4;
+    switch (type) {
+        case 0x8363: // GL_UNSIGNED_SHORT_5_6_5
+        case 0x8033: // GL_UNSIGNED_SHORT_4_4_4_4
+        case 0x8034: // GL_UNSIGNED_SHORT_5_5_5_1
+            bpp = 2;
+            break;
+        case 0x1401: // GL_UNSIGNED_BYTE
+        case 0x1400: // GL_BYTE
+            switch (format) {
+                case 0x1906: // GL_ALPHA
+                case 0x1909: // GL_LUMINANCE
+                    bpp = 1;
+                    break;
+                case 0x190A: // GL_LUMINANCE_ALPHA
+                    bpp = 2;
+                    break;
+                case 0x1907: // GL_RGB
+                    bpp = 3;
+                    break;
+                case 0x1908: // GL_RGBA
+                default:
+                    bpp = 4;
+                    break;
+            }
+            break;
+        default:
+            bpp = (format == 0x1907) ? 3 : 4;
+            break;
+    }
+    size_t total = static_cast<size_t>(width) * static_cast<size_t>(height) * bpp;
+    if (total > 64 * 1024 * 1024) return 0; // Cap to 64MB safety limit
+    return total;
+}
+
 
 void GlesBridge::dump_status() const {
     printf("[GlesBridge] Provider: %s, Supported: %s, Calls: %u, Draws: %u, Textures: %u, Viewport: %dx%d\n",
@@ -123,23 +173,40 @@ void GlesBridge::dump_status() const {
            diag_.total_calls, diag_.draw_arrays_calls, diag_.bind_texture_calls,
            diag_.viewport_w, diag_.viewport_h);
 }
-void GlesBridge::apply_active_viewport() {
+
+void GlesBridge::apply_active_viewport(bool force) {
     if (!p_glViewport || surface_w_ <= 0 || surface_h_ <= 0) return;
     int32_t tx = 0, ty = 0, tw = 0, th = 0;
     get_active_viewport(tx, ty, tw, th);
     diag_.viewport_w = tw;
     diag_.viewport_h = th;
-    p_glViewport(tx, ty, tw, th);
+    if (force || tx != last_applied_vx_ || ty != last_applied_vy_ || tw != last_applied_vw_ || th != last_applied_vh_) {
+        p_glViewport(tx, ty, tw, th);
+        last_applied_vx_ = tx;
+        last_applied_vy_ = ty;
+        last_applied_vw_ = tw;
+        last_applied_vh_ = th;
+    }
 }
 
 void GlesBridge::clear_screen() {
     if (p_glViewport && surface_w_ > 0 && surface_h_ > 0) {
-        p_glViewport(0, 0, surface_w_, surface_h_);
+        if (last_applied_vx_ != 0 || last_applied_vy_ != 0 || last_applied_vw_ != surface_w_ || last_applied_vh_ != surface_h_) {
+            p_glViewport(0, 0, surface_w_, surface_h_);
+            last_applied_vx_ = 0;
+            last_applied_vy_ = 0;
+            last_applied_vw_ = surface_w_;
+            last_applied_vh_ = surface_h_;
+        }
     }
-    if (p_glClearColor) p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+    if (!clear_color_set_) {
+        if (p_glClearColor) p_glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+        clear_color_set_ = true;
+    }
     if (p_glClear) p_glClear(0x00004000); // GL_COLOR_BUFFER_BIT
-    apply_active_viewport();
+    apply_active_viewport(true);
 }
+
 
 void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
     engine_ = &engine;
@@ -211,9 +278,16 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
         diag_.total_calls++;
         diag_.bind_texture_calls++;
         diag_.last_bound_texture = args[1];
-        if (p_glBindTexture) p_glBindTexture(args[0], args[1]);
+        uint32_t target = args[0];
+        uint32_t texture = args[1];
+        if (target != current_bound_target_ || texture != current_bound_texture_) {
+            current_bound_target_ = target;
+            current_bound_texture_ = texture;
+            if (p_glBindTexture) p_glBindTexture(target, texture);
+        }
         return 0;
     });
+
 
     engine.register_host_hook("glGenTextures", [this](const std::vector<uint32_t>& args) -> uint32_t {
         diag_.total_calls++;
@@ -240,10 +314,16 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
         if (n > 0 && guest_ptr >= 0x10000) {
             std::vector<uint32_t> ids(n, 0);
             engine_->read_memory(guest_ptr, ids.data(), n * sizeof(uint32_t));
+            for (int32_t i = 0; i < n; ++i) {
+                if (ids[i] == current_bound_texture_) {
+                    current_bound_texture_ = 0;
+                }
+            }
             if (p_glDeleteTextures) p_glDeleteTextures(n, ids.data());
         }
         return 0;
     });
+
 
     engine.register_host_hook("glTexParameterf", [this](const std::vector<uint32_t>& args) -> uint32_t {
         diag_.total_calls++;
@@ -310,10 +390,10 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
     engine.register_host_hook("glDrawArrays", [this](const std::vector<uint32_t>& args) -> uint32_t {
         diag_.total_calls++;
         diag_.draw_arrays_calls++;
+        uint64_t t_start = (perf_diag_ && perf_diag_->is_enabled()) ? PerfDiagnostics::get_now_us() : 0;
         uint32_t mode = args[0];
         int32_t first = static_cast<int32_t>(args[1]);
         int32_t count = static_cast<int32_t>(args[2]);
-
         // Safely marshal vertex pointer from guest memory to host buffer
         if (guest_vertex_ptr_ >= 0x10000 && count > 0) {
             size_t bytes_per_elem = (vertex_type_ == 0x1406) ? 4 : 2; // GL_FLOAT vs GL_SHORT
@@ -342,15 +422,22 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
             }
         }
 
-        apply_active_viewport();
+        uint64_t t_before_driver = (perf_diag_ && perf_diag_->is_enabled()) ? PerfDiagnostics::get_now_us() : 0;
+        apply_active_viewport(false);
         if (p_glDrawArrays) {
             p_glDrawArrays(mode, first, count);
+        }
+        if (perf_diag_ && perf_diag_->is_enabled()) {
+            uint64_t t_end = PerfDiagnostics::get_now_us();
+            perf_diag_->record_gles_driver(t_end - t_before_driver);
+            perf_diag_->record_gles_bridge(t_before_driver - t_start);
         }
         return 0;
     });
 
     engine.register_host_hook("glTexImage2D", [this](const std::vector<uint32_t>& args) -> uint32_t {
         diag_.total_calls++;
+        uint64_t t_upload = (perf_diag_ && perf_diag_->is_enabled()) ? PerfDiagnostics::get_now_us() : 0;
         uint32_t target = args[0];
         int32_t level = static_cast<int32_t>(args[1]);
         int32_t internalformat = static_cast<int32_t>(args[2]);
@@ -361,23 +448,25 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
         uint32_t type = (args.size() > 7) ? args[7] : 0x1401;   // GL_UNSIGNED_BYTE
         uint32_t guest_pixels = (args.size() > 8) ? args[8] : 0;
 
+        size_t pixel_bytes = compute_gles_pixel_bytes(width, height, format, type);
         const void* host_pixels = nullptr;
-        std::vector<uint8_t> pixel_buf;
-        if (guest_pixels >= 0x10000 && width > 0 && height > 0) {
-            size_t pixel_bytes = width * height * 4; // Assuming RGBA
-            pixel_buf.resize(pixel_bytes);
-            engine_->read_memory(guest_pixels, pixel_buf.data(), pixel_bytes);
-            host_pixels = pixel_buf.data();
+        if (guest_pixels >= 0x10000 && pixel_bytes > 0) {
+            host_tex_upload_buffer_.resize(pixel_bytes);
+            engine_->read_memory(guest_pixels, host_tex_upload_buffer_.data(), pixel_bytes);
+            host_pixels = host_tex_upload_buffer_.data();
         }
-
         if (p_glTexImage2D) {
             p_glTexImage2D(target, level, internalformat, width, height, border, format, type, host_pixels);
+        }
+        if (perf_diag_ && perf_diag_->is_enabled() && t_upload > 0) {
+            perf_diag_->record_texture_upload(PerfDiagnostics::get_now_us() - t_upload);
         }
         return 0;
     });
 
     engine.register_host_hook("glTexSubImage2D", [this](const std::vector<uint32_t>& args) -> uint32_t {
         diag_.total_calls++;
+        uint64_t t_upload = (perf_diag_ && perf_diag_->is_enabled()) ? PerfDiagnostics::get_now_us() : 0;
         uint32_t target = args[0];
         int32_t level = static_cast<int32_t>(args[1]);
         int32_t xoffset = static_cast<int32_t>(args[2]);
@@ -388,17 +477,18 @@ void GlesBridge::register_with_engine(Arm32NativeEngine& engine) {
         uint32_t type = (args.size() > 7) ? args[7] : 0x1401;
         uint32_t guest_pixels = (args.size() > 8) ? args[8] : 0;
 
+        size_t pixel_bytes = compute_gles_pixel_bytes(width, height, format, type);
         const void* host_pixels = nullptr;
-        std::vector<uint8_t> pixel_buf;
-        if (guest_pixels >= 0x10000 && width > 0 && height > 0) {
-            size_t pixel_bytes = width * height * 4;
-            pixel_buf.resize(pixel_bytes);
-            engine_->read_memory(guest_pixels, pixel_buf.data(), pixel_bytes);
-            host_pixels = pixel_buf.data();
+        if (guest_pixels >= 0x10000 && pixel_bytes > 0) {
+            host_tex_upload_buffer_.resize(pixel_bytes);
+            engine_->read_memory(guest_pixels, host_tex_upload_buffer_.data(), pixel_bytes);
+            host_pixels = host_tex_upload_buffer_.data();
         }
-
         if (p_glTexSubImage2D) {
             p_glTexSubImage2D(target, level, xoffset, yoffset, width, height, format, type, host_pixels);
+        }
+        if (perf_diag_ && perf_diag_->is_enabled() && t_upload > 0) {
+            perf_diag_->record_texture_upload(PerfDiagnostics::get_now_us() - t_upload);
         }
         return 0;
     });

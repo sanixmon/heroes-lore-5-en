@@ -12,6 +12,8 @@ namespace hl5 {
 
 class Arm32NativeEngine;
 
+class PerfDiagnostics;
+
 // Typed GLES 1.1 function pointer prototypes
 typedef void (*PFN_glBindTexture)(uint32_t target, uint32_t texture);
 typedef void (*PFN_glClear)(uint32_t mask);
@@ -74,17 +76,21 @@ public:
     const GlesDiagnostics& diagnostics() const { return diag_; }
     void reset_diagnostics();
     void dump_status() const;
+    void invalidate_state_cache();
+    void set_perf_diagnostics(PerfDiagnostics* diag) { perf_diag_ = diag; }
     void set_surface_size(int32_t width, int32_t height) {
         surface_w_ = width;
         surface_h_ = height;
-        apply_active_viewport();
+        invalidate_state_cache();
+        apply_active_viewport(true);
     }
     int32_t surface_width() const { return surface_w_; }
     int32_t surface_height() const { return surface_h_; }
 
     void set_stretch_mode(bool stretch) {
         stretch_mode_ = stretch;
-        apply_active_viewport();
+        invalidate_state_cache();
+        apply_active_viewport(true);
     }
     bool stretch_mode() const { return stretch_mode_; }
 
@@ -117,7 +123,7 @@ public:
         }
     }
 
-    void apply_active_viewport();
+    void apply_active_viewport(bool force = false);
     void clear_screen();
 
     static inline float unpack_float(uint32_t u) {
@@ -131,6 +137,7 @@ private:
     bool gles1_supported_;
     const char* provider_name_;
     Arm32NativeEngine* engine_;
+    PerfDiagnostics* perf_diag_ = nullptr;
     GlesDiagnostics diag_;
     int32_t surface_w_ = 0;
     int32_t surface_h_ = 0;
@@ -171,6 +178,16 @@ private:
     uint32_t texcoord_type_;
     int32_t  texcoord_stride_;
     std::vector<uint8_t> host_texcoord_buffer_;
+    std::vector<uint8_t> host_tex_upload_buffer_;
+
+    // State caching for low-end GPU overhead reduction
+    bool clear_color_set_ = false;
+    int32_t last_applied_vx_ = -1;
+    int32_t last_applied_vy_ = -1;
+    int32_t last_applied_vw_ = -1;
+    int32_t last_applied_vh_ = -1;
+    uint32_t current_bound_target_ = 0;
+    uint32_t current_bound_texture_ = 0;
 };
 
 } // namespace hl5

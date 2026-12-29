@@ -9,6 +9,11 @@ NDK_BIN="/home/ubuntu/android-sdk/ndk/25.2.9519653/toolchains/llvm/prebuilt/linu
 SDK_PLATFORM="/home/ubuntu/android-sdk/platforms/android-34/android.jar"
 BUILD_TOOLS="/home/ubuntu/android-sdk/build-tools/34.0.0"
 KEYSTORE="${HOME}/.android/debug.keystore"
+if [ -d "/usr/lib/jvm/java-1.17.0-openjdk-amd64" ]; then
+    export JAVA_HOME="/usr/lib/jvm/java-1.17.0-openjdk-amd64"
+    export PATH="${JAVA_HOME}/bin:${PATH}"
+fi
+
 
 echo "=== 1. Clean Build Directory ==="
 rm -rf "${ROOT_DIR}/android/app/build/intermediates"
@@ -18,8 +23,11 @@ mkdir -p "${ROOT_DIR}/android/app/build/intermediates/libs/arm64-v8a"
 mkdir -p "${ROOT_DIR}/android/app/build/outputs/apk"
 
 echo "=== 2. Compile Native ARM64 Shared Library (NDK r25b Clang++) ==="
-"${NDK_BIN}/aarch64-linux-android26-clang++" -shared -fPIC -std=c++17 -O2 \
+"${NDK_BIN}/aarch64-linux-android26-clang++" -shared -fPIC -std=c++17 -O3 \
+    -ffunction-sections -fdata-sections \
+    -fvisibility=hidden -fvisibility-inlines-hidden \
     -static-libstdc++ \
+    -Wl,--gc-sections \
     -Wl,-z,max-page-size=16384 \
     -I"${ROOT_DIR}/android/app/src/main/cpp" \
     -I"${ROOT_DIR}/android/app/src/main/cpp/third_party/unicorn/include" \
@@ -32,6 +40,8 @@ echo "=== 2. Compile Native ARM64 Shared Library (NDK r25b Clang++) ==="
     "${ROOT_DIR}/android/app/src/main/cpp/third_party/unicorn/lib/arm64-v8a/libunicorn.a" \
     -ldl -llog -lm \
     -o "${ROOT_DIR}/android/app/build/intermediates/libs/arm64-v8a/libhl5_arm64_bridge.so"
+"${NDK_BIN}/llvm-strip" --strip-unneeded "${ROOT_DIR}/android/app/build/intermediates/libs/arm64-v8a/libhl5_arm64_bridge.so"
+
 
 echo "=== 3. Compile Java Source Code (javac) ==="
 javac -cp "${SDK_PLATFORM}" \

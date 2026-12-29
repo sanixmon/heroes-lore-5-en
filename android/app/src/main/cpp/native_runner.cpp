@@ -8,6 +8,7 @@
 #include "arm32_elf_loader.h"
 #include <unicorn/arm.h>
 #include "hl5_save_trace.h"
+#include "hl5_perf_diagnostics.h"
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -34,6 +35,7 @@ hl5::Arm32ElfLoader    g_elf_loader;
 hl5::GlesBridge        g_gles_bridge;
 hl5::VfsAdapter        g_vfs_adapter;
 hl5::TypedHandleTable  g_handle_table;
+hl5::PerfDiagnostics   g_perf_diagnostics;
 std::mutex             g_engine_mutex;
 uint32_t               g_km_instance = 0;
 uint32_t               g_game_instance = 0;
@@ -54,6 +56,90 @@ int32_t                g_current_game_state = -1;
 int32_t                g_current_game_substate = -1;
 int32_t                g_current_game_popup = -1;
 bool                   g_engine_ready = false;
+int32_t                g_last_move_x[10] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+int32_t                g_last_move_y[10] = {-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+struct QueuedTouchEvent {
+    int32_t type;
+    int32_t game_x;
+    int32_t game_y;
+    int32_t pointer_id;
+};
+static constexpr size_t TOUCH_QUEUE_CAPACITY = 32;
+static QueuedTouchEvent g_touch_queue[TOUCH_QUEUE_CAPACITY];
+static size_t           g_touch_queue_count = 0;
+static std::mutex       g_touch_queue_mutex;
+static bool             g_game_flags_locked = false;
+
+void dispatch_single_touch(uint32_t touch_sym, uint32_t game_obj, uint32_t active_vt,
+                           int32_t event_type, int32_t game_x, int32_t game_y, int32_t pointerId) {
+    if (active_vt == 0x40163860 && game_obj >= 0x40000000) {
+        if (event_type == 0x13 && game_x < 140 && game_y > 100) {
+            uint8_t zero = 0;
+            g_native_engine.write_memory(game_obj + 293, &zero, 1);
+            g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
+                                                      0x13,
+                                                      static_cast<uint32_t>(game_x),
+                                                      static_cast<uint32_t>(game_y),
+                                                      static_cast<uint32_t>(pointerId)});
+            g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
+                                                      0x15,
+                                                      static_cast<uint32_t>(game_x),
+                                                      static_cast<uint32_t>(game_y),
+                                                      static_cast<uint32_t>(pointerId)});
+            g_touch_events_dispatched += 2;
+            return;
+        } else if (event_type == 0x14) {
+            uint8_t active_joy = 0;
+            int8_t joy_pid = -1;
+            g_native_engine.read_memory(game_obj + 293, &active_joy, 1);
+            g_native_engine.read_memory(game_obj + 292, &joy_pid, 1);
+            g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
+                                                      0x14,
+                                                      static_cast<uint32_t>(game_x),
+                                                      static_cast<uint32_t>(game_y),
+                                                      static_cast<uint32_t>(pointerId)});
+            if (active_joy != 0 && (pointerId == joy_pid || game_x < 160)) {
+                if (pointerId != joy_pid && joy_pid >= 0) {
+                    g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
+                                                              0x14,
+                                                              static_cast<uint32_t>(game_x),
+                                                              static_cast<uint32_t>(game_y),
+                                                              static_cast<uint32_t>(joy_pid)});
+                }
+                uint8_t zero = 0;
+                g_native_engine.write_memory(game_obj + 293, &zero, 1);
+            }
+            g_touch_events_dispatched++;
+            return;
+        }
+    }
+
+    g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
+                                              static_cast<uint32_t>(event_type),
+                                              static_cast<uint32_t>(game_x),
+                                              static_cast<uint32_t>(game_y),
+                                              static_cast<uint32_t>(pointerId)});
+    g_touch_events_dispatched++;
+}
+
+
+// Target frame pacing (60 FPS default, 30 FPS for low-power profile, 0 = unlimited)
+int32_t                g_target_fps = 60;
+std::chrono::steady_clock::time_point g_last_frame_time = std::chrono::steady_clock::now();
+
+// Cached symbol pointers to eliminate repetitive map lookup in frame loop
+uint32_t               g_cached_loop_sym = 0;
+uint32_t               g_cached_update_sym = 0;
+uint32_t               g_cached_touch_sym = 0;
+uint32_t               g_cached_load_logo_sym = 0;
+uint32_t               g_cached_set_state_sym = 0;
+uint32_t               g_cached_set_sub_sym = 0;
+uint32_t               g_cached_timer_loop_sym = 0;
+uint64_t               g_last_frame_wall_time_us = 0;
+uint64_t               g_sim_accumulator_us = 0;
+constexpr uint64_t     SIM_TICK_INTERVAL_US = 16667;
+
+
 std::string            g_last_frame_status = "Awaiting first frame";
 
 // Unique asset name mapping (mirrors CletEntry.getUniqueNumberFromStrings / getUniqueAssetNameFromID)
@@ -752,6 +838,7 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnSurfaceCreated(
     jstring externalPathStr) {
     // Runs on GLThread with active EGLContext!
     install_signal_handlers();
+    g_gles_bridge.invalidate_state_cache();
     LOGI("[MILESTONE 1/9] nativeOnSurfaceCreated entered on GLThread");
     g_frame_counter = 0;
     g_engine_ready = false;
@@ -795,6 +882,10 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnSurfaceCreated(
     // 3. Register GLES hooks + VFS hooks
     g_gles_bridge.register_with_engine(g_native_engine);
     g_vfs_adapter.register_with_engine(g_native_engine);
+
+    g_native_engine.set_perf_diagnostics(&g_perf_diagnostics);
+    g_gles_bridge.set_perf_diagnostics(&g_perf_diagnostics);
+    g_game_flags_locked = false;
 
     // 4. Load libHeroesLore5.so
     LOGI("[MILESTONE 4/9] Locating and loading ARM32 guest ELF libHeroesLore5.so");
@@ -1050,27 +1141,115 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnDrawFrame(
     jobject /*thiz*/) {
     // Runs on GLThread with current EGLContext!
     g_frame_counter++;
+    g_perf_diagnostics.record_frame_start();
     if (g_frame_counter == 1) {
         LOGI("[MILESTONE 6/9] First game loop frame triggered on GLThread");
     }
+    // Frame pacing / sleep yield to avoid overheating and busy-wait on high-refresh displays
+    uint64_t now_us = hl5::PerfDiagnostics::get_now_us();
+    if (g_last_frame_wall_time_us == 0) {
+        g_last_frame_wall_time_us = now_us;
+    }
+    uint64_t elapsed_us = now_us - g_last_frame_wall_time_us;
+    g_last_frame_wall_time_us = now_us;
+
+    // Clamp elapsed to 100ms (max 6 ticks) to prevent catch-up spike on app resume or long stalls
+    if (elapsed_us > 100000) {
+        elapsed_us = SIM_TICK_INTERVAL_US;
+    }
+    g_sim_accumulator_us += elapsed_us;
+
     if (g_engine_ready && g_km_instance != 0) {
-    g_gles_bridge.clear_screen();
-    g_gles_bridge.apply_active_viewport();
+        g_gles_bridge.clear_screen();
+        uint64_t lock_t0 = (g_perf_diagnostics.is_enabled()) ? hl5::PerfDiagnostics::get_now_us() : 0;
         std::lock_guard<std::mutex> lock(g_engine_mutex);
-        // Execute recurring frame lifecycle:
-        // 1. Process game logic and timers via nativeLoop if available
-        uint32_t loop_sym = g_elf_loader.find_symbol("Java_co_kr_eamobile_CletEntry_nativeLoop");
-        uint32_t update_sym = g_elf_loader.find_symbol("_ZN18MIDASKernelManager12updateScreenEv");
+        if (lock_t0 > 0) {
+            g_perf_diagnostics.record_lock_wait(hl5::PerfDiagnostics::get_now_us() - lock_t0);
+        }
+
+        // Drain pending touch events queued from Android UI thread
+        QueuedTouchEvent local_touches[TOUCH_QUEUE_CAPACITY];
+        size_t local_touch_count = 0;
+        {
+            std::lock_guard<std::mutex> qlock(g_touch_queue_mutex);
+            local_touch_count = g_touch_queue_count;
+            for (size_t i = 0; i < local_touch_count; ++i) {
+                local_touches[i] = g_touch_queue[i];
+            }
+            g_touch_queue_count = 0;
+        }
+
+        if (local_touch_count > 0) {
+            if (!g_cached_touch_sym) {
+                g_cached_touch_sym = g_elf_loader.find_symbol("Java_co_kr_eamobile_CletEntry_nativeTouchHandleEvent");
+                if (g_cached_touch_sym == 0) {
+                    g_cached_touch_sym = g_elf_loader.find_symbol("_Z16nativeTouchHandlev");
+                }
+            }
+            uint32_t touch_sym = g_cached_touch_sym;
+            if (touch_sym != 0) {
+                uint32_t game_obj = g_game_instance;
+                uint32_t active_vt = 0;
+                if (game_obj >= 0x40000000) {
+                    uint32_t st_ptr = 0;
+                    g_native_engine.read_memory(game_obj + 0x27c, &st_ptr, 4);
+                    if (st_ptr >= 0x40000000) {
+                        g_native_engine.read_memory(st_ptr, &active_vt, 4);
+                    }
+                }
+                for (size_t i = 0; i < local_touch_count; ++i) {
+                    const auto& evt = local_touches[i];
+                    dispatch_single_touch(touch_sym, game_obj, active_vt, evt.type, evt.game_x, evt.game_y, evt.pointer_id);
+                }
+            }
+        }
+
+        // Execute recurring frame lifecycle with cached symbols
+        if (!g_cached_loop_sym) {
+            g_cached_loop_sym = g_elf_loader.find_symbol("Java_co_kr_eamobile_CletEntry_nativeLoop");
+        }
+        if (!g_cached_timer_loop_sym) {
+            g_cached_timer_loop_sym = g_elf_loader.find_symbol("_ZN18MIDASKernelManager9timerLoopEv");
+        }
+        if (!g_cached_update_sym) {
+            g_cached_update_sym = g_elf_loader.find_symbol("_ZN18MIDASKernelManager12updateScreenEv");
+        }
         try {
-            if (loop_sym != 0) {
-                g_native_engine.call_function(loop_sym, {g_jnienv32_ptr, g_thiz_handle});
-            } else if (update_sym != 0) {
-                g_native_engine.call_function(update_sym, {g_km_instance});
+            uint64_t loop_t0 = (g_perf_diagnostics.is_enabled()) ? hl5::PerfDiagnostics::get_now_us() : 0;
+            int sim_ticks = 0;
+            while (g_sim_accumulator_us >= SIM_TICK_INTERVAL_US && sim_ticks < 4) {
+                g_native_engine.advance_sim_time(16);
+                if (g_cached_timer_loop_sym != 0) {
+                    g_native_engine.call_function(g_cached_timer_loop_sym, {g_km_instance});
+                }
+                g_sim_accumulator_us -= SIM_TICK_INTERVAL_US;
+                sim_ticks++;
+            }
+            // Ensure at least 1 simulation tick runs on initial boot frames or if accumulator is halfway
+            if (sim_ticks == 0 && (g_frame_counter <= 10 || g_sim_accumulator_us >= (SIM_TICK_INTERVAL_US / 2))) {
+                g_native_engine.advance_sim_time(16);
+                if (g_cached_timer_loop_sym != 0) {
+                    g_native_engine.call_function(g_cached_timer_loop_sym, {g_km_instance});
+                }
+                if (g_sim_accumulator_us >= (SIM_TICK_INTERVAL_US / 2)) {
+                    g_sim_accumulator_us = 0;
+                }
+                sim_ticks++;
+            }
+
+            // Render active screen
+            if (g_cached_update_sym != 0) {
+                g_native_engine.call_function(g_cached_update_sym, {g_km_instance});
+            } else if (g_cached_loop_sym != 0) {
+                g_native_engine.call_function(g_cached_loop_sym, {g_jnienv32_ptr, g_thiz_handle});
+            }
+
+            if (loop_t0 > 0) {
+                g_perf_diagnostics.record_guest_loop(hl5::PerfDiagnostics::get_now_us() - loop_t0);
             }
             if (g_frame_counter == 1) {
                 LOGI("[MILESTONE 7/9] Successfully executed first guest game-loop tick");
             }
-            
             // Query active state from CGame object ([0x40164368])
             uint32_t game_obj_var = 0x40164368;
             uint32_t game_obj = 0;
@@ -1080,39 +1259,26 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnDrawFrame(
                 uint32_t state_ptr = 0;
                 g_native_engine.read_memory(game_obj + 0x27c, &state_ptr, 4);
                 if (state_ptr >= 0x40000000) {
-                    uint32_t vtable = 0;
-                    g_native_engine.read_memory(state_ptr, &vtable, 4);
-                    int8_t s_id = 0, ss_id = 0, p_id = 0;
-                    g_native_engine.read_memory(state_ptr + 0xc, &s_id, 1);
-                    g_native_engine.read_memory(state_ptr + 0xd, &ss_id, 1);
-                    g_native_engine.read_memory(state_ptr + 0x14, &p_id, 1);
+                    uint8_t state_hdr[24] = {0};
+                    g_native_engine.read_memory(state_ptr, state_hdr, sizeof(state_hdr));
+                    uint32_t vtable = *reinterpret_cast<const uint32_t*>(&state_hdr[0]);
+                    int8_t s_id = static_cast<int8_t>(state_hdr[0xc]);
+                    int8_t ss_id = static_cast<int8_t>(state_hdr[0xd]);
+                    int8_t p_id = static_cast<int8_t>(state_hdr[0x14]);
                     g_current_game_state = s_id;
                     g_current_game_substate = ss_id;
                     g_current_game_popup = p_id;
 
-                    // Authentic Offline Hardening:
-                    // 1. Mark legacy carrier SMS flag [game_obj + 42] = 'N' (0x4E) to skip SMS consent loop.
-                    // 2. Mark cloud save check flag [game_obj + 142] = 1 (0x01) so Title Screen and Data Management
-                    //    bypass DSPSock::DSP_Connect() and transition directly to Main Menu (State 4) & local storage.
-                    uint8_t sms_flag = 0, server_check_flag = 0;
-                    g_native_engine.read_memory(game_obj + 42, &sms_flag, 1);
-                    g_native_engine.read_memory(game_obj + 142, &server_check_flag, 1);
-
-                    if (sms_flag == 0) {
+                    if (!g_game_flags_locked) {
                         uint8_t flag = 'N';
                         g_native_engine.write_memory(game_obj + 42, &flag, 1);
-                    }
-                    if (server_check_flag != 1) {
-                        uint8_t flag = 1;
+                        flag = 1;
                         g_native_engine.write_memory(game_obj + 142, &flag, 1);
-                    }
-                    // Enable Fixed D-Pad mode ([game_obj + 143] |= 1) so the virtual directional pad
-                    // is anchored at (65, 175) and responds immediately to directional button taps.
-                    uint8_t dpad_opt = 0;
-                    g_native_engine.read_memory(game_obj + 143, &dpad_opt, 1);
-                    if ((dpad_opt & 1) == 0) {
+                        uint8_t dpad_opt = 0;
+                        g_native_engine.read_memory(game_obj + 143, &dpad_opt, 1);
                         dpad_opt |= 1;
                         g_native_engine.write_memory(game_obj + 143, &dpad_opt, 1);
+                        g_game_flags_locked = true;
                     }
 
                     // ONLY apply StateMainMenu transitions when state_ptr is an instance of StateMainMenu
@@ -1121,20 +1287,28 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnDrawFrame(
                     if (vtable == 0x40163ae0) {
                         if (s_id == 0) {
                             // Cold boot fast-fail: bypass 60s dead-server CheckEvent hang
-                            uint32_t load_logo_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu14LoadLogoSpriteEa");
-                            uint32_t set_state_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu8SetStateEa");
-                            if (load_logo_sym != 0 && set_state_sym != 0) {
-                                g_native_engine.call_function(load_logo_sym, {state_ptr, 0});
-                                g_native_engine.call_function(set_state_sym, {state_ptr, 2});
+                            if (!g_cached_load_logo_sym) {
+                                g_cached_load_logo_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu14LoadLogoSpriteEa");
+                            }
+                            if (!g_cached_set_state_sym) {
+                                g_cached_set_state_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu8SetStateEa");
+                            }
+                            if (g_cached_load_logo_sym != 0 && g_cached_set_state_sym != 0) {
+                                g_native_engine.call_function(g_cached_load_logo_sym, {state_ptr, 0});
+                                g_native_engine.call_function(g_cached_set_state_sym, {state_ptr, 2});
                                 LOGI("[OFFLINE_HARDENING] Fast-failed cold boot State 0 (CheckEvent) -> State 2 (DrawLogo)");
                             }
                         } else if (s_id == 2 && ss_id == 1) {
                             // If SMS consent prompt (SubState 1) was somehow entered, cleanly recover to Logo Animation (SubState 3)
-                            uint32_t load_logo_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu14LoadLogoSpriteEa");
-                            uint32_t set_sub_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu11SetSubStateEa");
-                            if (load_logo_sym != 0 && set_sub_sym != 0) {
-                                g_native_engine.call_function(load_logo_sym, {state_ptr, 1});
-                                g_native_engine.call_function(set_sub_sym, {state_ptr, 3});
+                            if (!g_cached_load_logo_sym) {
+                                g_cached_load_logo_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu14LoadLogoSpriteEa");
+                            }
+                            if (!g_cached_set_sub_sym) {
+                                g_cached_set_sub_sym = g_elf_loader.find_symbol("_ZN13StateMainMenu11SetSubStateEa");
+                            }
+                            if (g_cached_load_logo_sym != 0 && g_cached_set_sub_sym != 0) {
+                                g_native_engine.call_function(g_cached_load_logo_sym, {state_ptr, 1});
+                                g_native_engine.call_function(g_cached_set_sub_sym, {state_ptr, 3});
                                 LOGI("[OFFLINE_HARDENING] Recovered from SMS consent prompt (SubState 1) -> Logo Animation (SubState 3)");
                             }
                         } else if (s_id == 3) {
@@ -1159,30 +1333,52 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnDrawFrame(
     if (diag.draw_arrays_calls > 0 && g_frame_counter <= 5) {
         LOGI("[MILESTONE 9/9] Non-empty rendered frame confirmed (total draws: %u)", diag.draw_arrays_calls);
     }
-    char status_buf[512];
-    snprintf(status_buf, sizeof(status_buf),
-             "HL5 Frame #%llu | GLES Provider: %s\n"
-             "Viewport: %dx%d | State: %d.%d (Pop: %d)\n"
-             "DrawArrays: %u | TexBinds: %u (Tex: %u)\n"
-             "Touch Rx/Tx: %u/%u | Last: t=%d raw=(%d,%d) game=(%d,%d)\n"
-             "Ortho: [%.0f, %.0f, %.0f, %.0f]\n"
-             "Status: %s",
-             static_cast<unsigned long long>(g_frame_counter),
-             g_gles_bridge.gles_provider_name(),
-             g_surface_w, g_surface_h,
-             g_current_game_state, g_current_game_substate, g_current_game_popup,
-             diag.draw_arrays_calls,
-             diag.bind_texture_calls,
-             diag.last_bound_texture,
-             g_touch_events_received.load(),
-             g_touch_events_dispatched.load(),
-             g_last_touch_type,
-             g_last_touch_raw_x, g_last_touch_raw_y,
-             g_last_touch_game_x, g_last_touch_game_y,
-             diag.last_ortho_left, diag.last_ortho_right,
-             diag.last_ortho_bottom, diag.last_ortho_top,
-             g_last_frame_status.c_str());
-
+    if (g_frame_counter > 5 && g_frame_counter % 60 != 0) {
+        return nullptr;
+    }
+    char status_buf[1024];
+    if (g_perf_diagnostics.is_enabled()) {
+        auto snap = g_perf_diagnostics.get_snapshot(g_target_fps);
+        snprintf(status_buf, sizeof(status_buf),
+                 "HL5 Frame #%llu | FPS: %.1f (Cap: %d) | Avg: %.1fms\n"
+                 "P50/P95/P99: %.1f / %.1f / %.1f ms | Max: %.1fms\n"
+                 ">16.6ms: %u (%.1f%%) | >33.3ms: %u (%.1f%%)\n"
+                 "RSS: %ldMB | Draws: %u | State: %d.%d\n"
+                 "Touch Rx/Tx: %u/%u | Status: %s",
+                 static_cast<unsigned long long>(g_frame_counter),
+                 snap.fps, snap.target_fps, snap.avg_frame_time_ms,
+                 snap.p50_frame_time_ms, snap.p95_frame_time_ms, snap.p99_frame_time_ms, snap.max_frame_time_ms,
+                 snap.frames_over_16ms, (snap.total_frames > 0 ? (snap.frames_over_16ms * 100.0 / snap.total_frames) : 0.0),
+                 snap.frames_over_33ms, (snap.total_frames > 0 ? (snap.frames_over_33ms * 100.0 / snap.total_frames) : 0.0),
+                 snap.current_rss_kb / 1024,
+                 diag.draw_arrays_calls,
+                 g_current_game_state, g_current_game_substate,
+                 g_touch_events_received.load(), g_touch_events_dispatched.load(),
+                 g_last_frame_status.c_str());
+    } else {
+        snprintf(status_buf, sizeof(status_buf),
+                 "HL5 Frame #%llu | GLES Provider: %s\n"
+                 "Viewport: %dx%d | State: %d.%d (Pop: %d)\n"
+                 "DrawArrays: %u | TexBinds: %u (Tex: %u)\n"
+                 "Touch Rx/Tx: %u/%u | Last: t=%d raw=(%d,%d) game=(%d,%d)\n"
+                 "Ortho: [%.0f, %.0f, %.0f, %.0f]\n"
+                 "Status: %s",
+                 static_cast<unsigned long long>(g_frame_counter),
+                 g_gles_bridge.gles_provider_name(),
+                 g_surface_w, g_surface_h,
+                 g_current_game_state, g_current_game_substate, g_current_game_popup,
+                 diag.draw_arrays_calls,
+                 diag.bind_texture_calls,
+                 diag.last_bound_texture,
+                 g_touch_events_received.load(),
+                 g_touch_events_dispatched.load(),
+                 g_last_touch_type,
+                 g_last_touch_raw_x, g_last_touch_raw_y,
+                 g_last_touch_game_x, g_last_touch_game_y,
+                 diag.last_ortho_left, diag.last_ortho_right,
+                 diag.last_ortho_bottom, diag.last_ortho_top,
+                 g_last_frame_status.c_str());
+    }
     return env->NewStringUTF(status_buf);
 }
 
@@ -1235,81 +1431,34 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnTouchEvent(
     if (!g_engine_ready || g_km_instance == 0) {
         return;
     }
-
-    std::lock_guard<std::mutex> lock(g_engine_mutex);
-    uint32_t touch_sym = g_elf_loader.find_symbol("Java_co_kr_eamobile_CletEntry_nativeTouchHandleEvent");
-    if (touch_sym == 0) {
-        touch_sym = g_elf_loader.find_symbol("_Z16nativeTouchHandlev"); // Fallback check
+    // Filter sub-pixel redundant move events on virtual 400x240 grid to avoid UI thread lock contention
+    // Multi-touch tracking: filter sub-pixel redundant move events on virtual 400x240 grid per pointer
+    if (pointerId >= 0 && pointerId < 10) {
+        if (action == 2) {
+            if (game_x == g_last_move_x[pointerId] && game_y == g_last_move_y[pointerId]) {
+                return; // Redundant move for this pointer
+            }
+            g_last_move_x[pointerId] = game_x;
+            g_last_move_y[pointerId] = game_y;
+        } else if (action == 1) { // UP
+            g_last_move_x[pointerId] = -1;
+            g_last_move_y[pointerId] = -1;
+        } else if (action == 0) { // DOWN
+            g_last_move_x[pointerId] = game_x;
+            g_last_move_y[pointerId] = game_y;
+        }
     }
-    if (touch_sym != 0) {
-        try {
-            // JNI signature: nativeTouchHandleEvent(JNIEnv* env, jobject thiz, jint type, jint x, jint y, jint id)
-            // In Unicorn guest execution:
-            // R0 = jnienv (0), R1 = thiz (0), R2 = type, R3 = x
-            uint32_t game_obj = 0;
-            g_native_engine.read_memory(0x40164368, &game_obj, 4);
-            uint32_t active_vt = 0;
-            if (game_obj >= 0x40000000) {
-                uint32_t st_ptr = 0;
-                g_native_engine.read_memory(game_obj + 0x27c, &st_ptr, 4);
-                if (st_ptr >= 0x40000000) {
-                    g_native_engine.read_memory(st_ptr, &active_vt, 4);
-                }
-            }
 
-            // In StateGame (vtable 0x40163860), ensure the virtual D-Pad never locks on a stale pointerId
-            // and immediately triggers directional movement (0x15 MOVE) on initial D-Pad press (0x13 DOWN):
-            if (active_vt == 0x40163860 && game_obj >= 0x40000000) {
-                if (event_type == 0x13 && game_x < 140 && game_y > 100) {
-                    uint8_t zero = 0;
-                    g_native_engine.write_memory(game_obj + 293, &zero, 1);
-                    g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
-                                                              0x13,
-                                                              static_cast<uint32_t>(game_x),
-                                                              static_cast<uint32_t>(game_y),
-                                                              static_cast<uint32_t>(pointerId)});
-                    g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
-                                                              0x15,
-                                                              static_cast<uint32_t>(game_x),
-                                                              static_cast<uint32_t>(game_y),
-                                                              static_cast<uint32_t>(pointerId)});
-                    g_touch_events_dispatched += 2;
-                    return;
-                } else if (event_type == 0x14) {
-                    uint8_t active_joy = 0;
-                    int8_t joy_pid = -1;
-                    g_native_engine.read_memory(game_obj + 293, &active_joy, 1);
-                    g_native_engine.read_memory(game_obj + 292, &joy_pid, 1);
-                    g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
-                                                              0x14,
-                                                              static_cast<uint32_t>(game_x),
-                                                              static_cast<uint32_t>(game_y),
-                                                              static_cast<uint32_t>(pointerId)});
-                    // If the analog stick was active and this release is on the left side or matches joy_pid, ensure clean release
-                    if (active_joy != 0 && (pointerId == joy_pid || game_x < 160)) {
-                        if (pointerId != joy_pid && joy_pid >= 0) {
-                            g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
-                                                                      0x14,
-                                                                      static_cast<uint32_t>(game_x),
-                                                                      static_cast<uint32_t>(game_y),
-                                                                      static_cast<uint32_t>(joy_pid)});
-                        }
-                        uint8_t zero = 0;
-                        g_native_engine.write_memory(game_obj + 293, &zero, 1);
-                    }
-                    g_touch_events_dispatched++;
-                    return;
-                }
-            }
-
-            g_native_engine.call_function(touch_sym, {g_jnienv32_ptr, g_thiz_handle,
-                                                      static_cast<uint32_t>(event_type),
-                                                      static_cast<uint32_t>(game_x),
-                                                      static_cast<uint32_t>(game_y),
-                                                      static_cast<uint32_t>(pointerId)});
-            g_touch_events_dispatched++;
-        } catch (const std::exception& e) {
-            g_last_frame_status = std::string("Touch dispatch error: ") + e.what();
+    {
+        std::lock_guard<std::mutex> qlock(g_touch_queue_mutex);
+        // Coalesce rapid consecutive ACTION_MOVE events for the same pointer to avoid queue bloat
+        if (event_type == 0x15 && g_touch_queue_count > 0 &&
+            g_touch_queue[g_touch_queue_count - 1].type == 0x15 &&
+            g_touch_queue[g_touch_queue_count - 1].pointer_id == pointerId) {
+            g_touch_queue[g_touch_queue_count - 1].game_x = game_x;
+            g_touch_queue[g_touch_queue_count - 1].game_y = game_y;
+        } else if (g_touch_queue_count < TOUCH_QUEUE_CAPACITY) {
+            g_touch_queue[g_touch_queue_count++] = QueuedTouchEvent{event_type, game_x, game_y, pointerId};
         }
     }
 }
@@ -1322,11 +1471,57 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeSetStretchMode(
 }
 
 JNIEXPORT void JNICALL
+Java_co_kr_eamobile_hl5_runner_MainActivity_nativeSetTargetFps(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jint targetFps) {
+    if (targetFps < 0) targetFps = 0;
+    if (targetFps > 120) targetFps = 120;
+    g_target_fps = targetFps;
+    LOGI("nativeSetTargetFps set to %d FPS", g_target_fps);
+}
+
+JNIEXPORT void JNICALL
+Java_co_kr_eamobile_hl5_runner_MainActivity_nativeSetDiagnosticsEnabled(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/,
+    jboolean enabled) {
+    g_perf_diagnostics.set_enabled(enabled != JNI_FALSE);
+    LOGI("nativeSetDiagnosticsEnabled set to %s", (enabled != JNI_FALSE) ? "ENABLED" : "DISABLED");
+}
+
+JNIEXPORT jstring JNICALL
+Java_co_kr_eamobile_hl5_runner_MainActivity_nativeGetPerformanceReport(
+    JNIEnv* env,
+    jobject /*thiz*/) {
+    std::string report = g_perf_diagnostics.format_report(g_target_fps);
+    return env->NewStringUTF(report.c_str());
+}
+
+JNIEXPORT void JNICALL
+Java_co_kr_eamobile_hl5_runner_MainActivity_nativeResetPerformanceDiagnostics(
+    JNIEnv* /*env*/,
+    jobject /*thiz*/) {
+    g_perf_diagnostics.reset();
+}
+
+JNIEXPORT void JNICALL
 Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnPause(
     JNIEnv* /*env*/,
     jobject /*thiz*/) {
     LOGI("nativeOnPause invoked from UI thread");
     std::lock_guard<std::mutex> lock(g_engine_mutex);
+    for (int i = 0; i < 10; ++i) {
+        g_last_move_x[i] = -1;
+        g_last_move_y[i] = -1;
+    }
+    g_game_flags_locked = false;
+    {
+        std::lock_guard<std::mutex> qlock(g_touch_queue_mutex);
+        g_touch_queue_count = 0;
+    }
+    g_last_frame_wall_time_us = 0;
+    g_sim_accumulator_us = 0;
     if (g_engine_ready && g_km_instance != 0) {
         try {
             uint32_t deinit_sym = g_elf_loader.find_symbol("_ZN18MIDASKernelManager14deinit2DScreenEv");
@@ -1345,6 +1540,19 @@ Java_co_kr_eamobile_hl5_runner_MainActivity_nativeOnResume(
     jobject /*thiz*/) {
     LOGI("nativeOnResume invoked from UI thread");
     std::lock_guard<std::mutex> lock(g_engine_mutex);
+    g_gles_bridge.invalidate_state_cache();
+    g_last_frame_time = std::chrono::steady_clock::now();
+    for (int i = 0; i < 10; ++i) {
+        g_last_move_x[i] = -1;
+        g_last_move_y[i] = -1;
+    }
+    g_game_flags_locked = false;
+    {
+        std::lock_guard<std::mutex> qlock(g_touch_queue_mutex);
+        g_touch_queue_count = 0;
+    }
+    g_last_frame_wall_time_us = 0;
+    g_sim_accumulator_us = 0;
     if (g_engine_ready && g_km_instance != 0) {
         try {
             uint32_t init_sym = g_elf_loader.find_symbol("_ZN18MIDASKernelManager12init2DScreenEv");

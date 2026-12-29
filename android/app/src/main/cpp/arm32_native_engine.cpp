@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cerrno>
 #include "hl5_save_trace.h"
+#include "hl5_perf_diagnostics.h"
 #ifdef __ANDROID__
 #include <android/log.h>
 #define LOG_TAG "HL5_Arm32Engine"
@@ -46,6 +47,18 @@ bool Arm32NativeEngine::initialize() {
     if (err != UC_ERR_OK) {
         return false;
     }
+    heap_curr_ = NATIVE_HEAP_BASE;
+    next_trampoline_addr_ = NATIVE_TRAMPOLINE_BASE;
+    trampoline_map_.clear();
+    host_hooks_.clear();
+    trampolines_.clear();
+    trampolines_.reserve(256);
+    args_pool_.clear();
+    args_pool_.emplace_back();
+    args_pool_[0].reserve(16);
+    call_depth_ = 0;
+    sim_time_ms_ = 10000;
+
 
     // 1. Map Stack: 0x70000000 .. 0x70020000
     if (!map_memory(NATIVE_STACK_BASE, NATIVE_STACK_SIZE, UC_PROT_READ | UC_PROT_WRITE)) {
@@ -135,29 +148,65 @@ uint32_t Arm32NativeEngine::write_string(const std::string& str) {
 }
 
 std::string Arm32NativeEngine::read_string(uint32_t guest_addr, size_t max_len) {
-    if (guest_addr == 0) return "";
+    if (guest_addr == 0 || max_len == 0) return "";
     std::string result;
-    result.reserve(64);
-    for (size_t i = 0; i < max_len; ++i) {
-        char c = 0;
-        if (!read_memory(guest_addr + i, &c, 1) || c == '\0') break;
-        result.push_back(c);
+    result.reserve(std::min(max_len, static_cast<size_t>(64)));
+    char chunk[64];
+    size_t total_read = 0;
+    while (total_read < max_len) {
+        uint32_t cur = guest_addr + total_read;
+        size_t bytes_to_page_end = 4096 - (cur & 4095);
+        size_t to_read = std::min({sizeof(chunk), max_len - total_read, bytes_to_page_end});
+        if (!read_memory(cur, chunk, to_read)) {
+            char c = 0;
+            while (total_read < max_len && read_memory(guest_addr + total_read, &c, 1)) {
+                if (c == '\0') return result;
+                result.push_back(c);
+                total_read++;
+            }
+            break;
+        }
+        size_t len = 0;
+        bool found_null = false;
+        while (len < to_read) {
+            if (chunk[len] == '\0') {
+                found_null = true;
+                break;
+            }
+            len++;
+        }
+        result.append(chunk, len);
+        if (found_null) {
+            break;
+        }
+        total_read += to_read;
     }
     return result;
 }
+
+
 uint32_t Arm32NativeEngine::register_host_hook(const std::string& name, HostHookFn fn) {
-    for (const auto& pair : trampoline_map_) {
-        if (pair.second == name) {
-            host_hooks_[name] = std::move(fn);
-            return pair.first;
+    for (size_t i = 0; i < trampolines_.size(); ++i) {
+        if (trampolines_[i].name == name) {
+            trampolines_[i].fn = fn;
+            trampolines_[i].has_hook = true;
+            host_hooks_[name] = fn;
+            return NATIVE_TRAMPOLINE_BASE + static_cast<uint32_t>(i * 8);
         }
     }
     uint32_t t_addr = next_trampoline_addr_;
     next_trampoline_addr_ += 8;
     trampoline_map_[t_addr] = name;
-    host_hooks_[name] = std::move(fn);
+    host_hooks_[name] = fn;
+
+    uint32_t idx = (t_addr - NATIVE_TRAMPOLINE_BASE) >> 3;
+    if (idx >= trampolines_.size()) {
+        trampolines_.resize(idx + 1);
+    }
+    trampolines_[idx] = TrampolineEntry{name, std::move(fn), true};
     return t_addr;
 }
+
 
 uint32_t Arm32NativeEngine::get_or_create_hook(const std::string& name) {
     for (const auto& pair : trampoline_map_) {
@@ -178,10 +227,16 @@ static std::unordered_map<int, std::string> g_hl5_save_fd_paths;
 void Arm32NativeEngine::setup_default_libc_hooks() {
     register_host_hook("memcpy", [this](const std::vector<uint32_t>& args) -> uint32_t {
         uint32_t dst = args[0], src = args[1], n = args[2];
-        if (n > 0) {
-            std::vector<uint8_t> buf(n);
-            read_memory(src, buf.data(), n);
-            write_memory(dst, buf.data(), n);
+        if (n > 0 && dst != src) {
+            if (n <= 1024) {
+                uint8_t stack_buf[1024];
+                read_memory(src, stack_buf, n);
+                write_memory(dst, stack_buf, n);
+            } else {
+                std::vector<uint8_t> buf(n);
+                read_memory(src, buf.data(), n);
+                write_memory(dst, buf.data(), n);
+            }
         }
         return dst;
     });
@@ -189,21 +244,51 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
     register_host_hook("memset", [this](const std::vector<uint32_t>& args) -> uint32_t {
         uint32_t dst = args[0], val = args[1] & 0xFF, n = args[2];
         if (n > 0) {
-            std::vector<uint8_t> buf(n, static_cast<uint8_t>(val));
-            write_memory(dst, buf.data(), n);
+            if (n <= 1024) {
+                uint8_t stack_buf[1024];
+                std::memset(stack_buf, val, n);
+                write_memory(dst, stack_buf, n);
+            } else {
+                uint8_t chunk[1024];
+                std::memset(chunk, val, sizeof(chunk));
+                size_t written = 0;
+                while (written < n) {
+                    size_t to_write = std::min(sizeof(chunk), n - written);
+                    write_memory(dst + written, chunk, to_write);
+                    written += to_write;
+                }
+            }
         }
         return dst;
     });
 
     register_host_hook("strlen", [this](const std::vector<uint32_t>& args) -> uint32_t {
         uint32_t addr = args[0];
+        if (addr == 0) return 0;
         uint32_t count = 0;
-        char c = 0;
-        while (read_memory(addr + count, &c, 1) && c != 0) {
-            count++;
+        char chunk[64];
+        while (true) {
+            uint32_t cur = addr + count;
+            size_t bytes_to_page_end = 4096 - (cur & 4095);
+            size_t to_read = std::min(sizeof(chunk), bytes_to_page_end);
+            if (!read_memory(cur, chunk, to_read)) {
+                char c = 0;
+                while (read_memory(addr + count, &c, 1) && c != '\0') {
+                    count++;
+                }
+                return count;
+            }
+            for (size_t i = 0; i < to_read; ++i) {
+                if (chunk[i] == '\0') {
+                    return count + static_cast<uint32_t>(i);
+                }
+            }
+            count += static_cast<uint32_t>(to_read);
         }
         return count;
     });
+
+
 
     register_host_hook("malloc", [this](const std::vector<uint32_t>& args) -> uint32_t {
         return allocate_heap(args[0], 8);
@@ -246,19 +331,87 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
     });
 
     register_host_hook("strcmp", [this](const std::vector<uint32_t>& args) -> uint32_t {
-        std::string s1 = read_string(args[0]);
-        std::string s2 = read_string(args[1]);
-        if (s1 == s2) return 0;
-        return (s1 > s2) ? 1 : static_cast<uint32_t>(-1);
+        uint32_t s1_addr = args[0];
+        uint32_t s2_addr = args[1];
+        if (s1_addr == s2_addr) return 0;
+        if (s1_addr == 0) return static_cast<uint32_t>(-1);
+        if (s2_addr == 0) return 1;
+        char c1[64], c2[64];
+        uint32_t offset = 0;
+        while (true) {
+            size_t page_rem1 = 4096 - ((s1_addr + offset) & 4095);
+            size_t page_rem2 = 4096 - ((s2_addr + offset) & 4095);
+            size_t to_read = std::min({sizeof(c1), page_rem1, page_rem2});
+            bool ok1 = read_memory(s1_addr + offset, c1, to_read);
+            bool ok2 = read_memory(s2_addr + offset, c2, to_read);
+            if (!ok1 || !ok2) {
+                char b1 = 0, b2 = 0;
+                while (read_memory(s1_addr + offset, &b1, 1) && read_memory(s2_addr + offset, &b2, 1)) {
+                    unsigned char u1 = static_cast<unsigned char>(b1);
+                    unsigned char u2 = static_cast<unsigned char>(b2);
+                    if (u1 != u2) return (u1 < u2) ? static_cast<uint32_t>(-1) : 1;
+                    if (u1 == '\0') return 0;
+                    offset++;
+                }
+                return 0;
+            }
+            for (size_t i = 0; i < to_read; ++i) {
+                unsigned char u1 = static_cast<unsigned char>(c1[i]);
+                unsigned char u2 = static_cast<unsigned char>(c2[i]);
+                if (u1 != u2) {
+                    return (u1 < u2) ? static_cast<uint32_t>(-1) : 1;
+                }
+                if (u1 == '\0') {
+                    return 0;
+                }
+            }
+            offset += static_cast<uint32_t>(to_read);
+        }
     });
 
     register_host_hook("strncmp", [this](const std::vector<uint32_t>& args) -> uint32_t {
+        uint32_t s1_addr = args[0];
+        uint32_t s2_addr = args[1];
         size_t n = args[2];
-        std::string s1 = read_string(args[0], n);
-        std::string s2 = read_string(args[1], n);
-        if (s1 == s2) return 0;
-        return (s1 > s2) ? 1 : static_cast<uint32_t>(-1);
+        if (s1_addr == s2_addr || n == 0) return 0;
+        if (s1_addr == 0) return static_cast<uint32_t>(-1);
+        if (s2_addr == 0) return 1;
+        char c1[64], c2[64];
+        size_t checked = 0;
+        while (checked < n) {
+            size_t page_rem1 = 4096 - ((s1_addr + checked) & 4095);
+            size_t page_rem2 = 4096 - ((s2_addr + checked) & 4095);
+            size_t to_check = std::min({sizeof(c1), n - checked, page_rem1, page_rem2});
+            bool ok1 = read_memory(s1_addr + checked, c1, to_check);
+            bool ok2 = read_memory(s2_addr + checked, c2, to_check);
+            if (!ok1 || !ok2) {
+                char b1 = 0, b2 = 0;
+                while (checked < n && read_memory(s1_addr + checked, &b1, 1) && read_memory(s2_addr + checked, &b2, 1)) {
+                    unsigned char u1 = static_cast<unsigned char>(b1);
+                    unsigned char u2 = static_cast<unsigned char>(b2);
+                    if (u1 != u2) return (u1 < u2) ? static_cast<uint32_t>(-1) : 1;
+                    if (u1 == '\0') return 0;
+                    checked++;
+                }
+                return 0;
+            }
+            for (size_t i = 0; i < to_check; ++i) {
+                unsigned char u1 = static_cast<unsigned char>(c1[i]);
+                unsigned char u2 = static_cast<unsigned char>(c2[i]);
+                if (u1 != u2) {
+                    return (u1 < u2) ? static_cast<uint32_t>(-1) : 1;
+                }
+                if (u1 == '\0') {
+                    return 0;
+                }
+            }
+            checked += to_check;
+        }
+        return 0;
     });
+
+
+
 
     register_host_hook("connect", [](const std::vector<uint32_t>&) -> uint32_t {
         return 0xFFFFFFFF; // Offline mock
@@ -285,16 +438,18 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
 
     register_host_hook("ftime", [this](const std::vector<uint32_t>& args) -> uint32_t {
         uint32_t tp_ptr = args[0];
-        struct timeval tv;
-        gettimeofday(&tv, nullptr);
-        uint32_t sec = static_cast<uint32_t>(tv.tv_sec);
-        uint16_t millitm = static_cast<uint16_t>(tv.tv_usec / 1000);
-        int16_t timezone = 0;
-        int16_t dstflag = 0;
-        write_memory(tp_ptr, &sec, 4);
-        write_memory(tp_ptr + 4, &millitm, 2);
-        write_memory(tp_ptr + 6, &timezone, 2);
-        write_memory(tp_ptr + 8, &dstflag, 2);
+        if (tp_ptr == 0) return 0xFFFFFFFF;
+        struct {
+            uint32_t time;
+            uint16_t millitm;
+            int16_t timezone;
+            int16_t dstflag;
+        } __attribute__((packed)) tb;
+        tb.time = static_cast<uint32_t>(sim_time_ms_ / 1000);
+        tb.millitm = static_cast<uint16_t>(sim_time_ms_ % 1000);
+        tb.timezone = 0;
+        tb.dstflag = 0;
+        write_memory(tp_ptr, &tb, sizeof(tb));
         return 0;
     });
 
@@ -359,18 +514,17 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
     });
 
     register_host_hook("__android_log_print", [this](const std::vector<uint32_t>& args) -> uint32_t {
+        if (!guest_logging_enabled_) return 0;
         if (args.size() >= 3) {
             int prio = static_cast<int>(args[0]);
             uint32_t tag_ptr = args[1];
             uint32_t fmt_ptr = args[2];
             char tag[64] = {0};
             char fmt[256] = {0};
-            for (size_t i = 0; i < sizeof(tag) - 1; ++i) {
-                if (!read_memory(tag_ptr + i, &tag[i], 1) || tag[i] == 0) break;
-            }
-            for (size_t i = 0; i < sizeof(fmt) - 1; ++i) {
-                if (!read_memory(fmt_ptr + i, &fmt[i], 1) || fmt[i] == 0) break;
-            }
+            read_memory(tag_ptr, tag, sizeof(tag) - 1);
+            tag[sizeof(tag) - 1] = '\0';
+            read_memory(fmt_ptr, fmt, sizeof(fmt) - 1);
+            fmt[sizeof(fmt) - 1] = '\0';
 #ifdef __ANDROID__
             __android_log_print(prio, tag[0] ? tag : "HL5_Guest", "%s", fmt);
 #else
@@ -400,14 +554,19 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
 
     register_host_hook("memmove", [this](const std::vector<uint32_t>& args) -> uint32_t {
         uint32_t dst = args[0], src = args[1], n = args[2];
-        if (n > 0) {
-            std::vector<uint8_t> buf(n);
-            read_memory(src, buf.data(), n);
-            write_memory(dst, buf.data(), n);
+        if (n > 0 && dst != src) {
+            if (n <= 1024) {
+                uint8_t stack_buf[1024];
+                read_memory(src, stack_buf, n);
+                write_memory(dst, stack_buf, n);
+            } else {
+                std::vector<uint8_t> buf(n);
+                read_memory(src, buf.data(), n);
+                write_memory(dst, buf.data(), n);
+            }
         }
         return dst;
     });
-
     // POSIX Filesystem Hooks for Save/Load Persistence (MC_fsOpen, MC_fsRead, MC_fsWrite, etc.)
     register_host_hook("stat", [this](const std::vector<uint32_t>& args) -> uint32_t {
         std::string path = read_string(args[0]);
@@ -612,8 +771,19 @@ void Arm32NativeEngine::setup_default_libc_hooks() {
 
 void Arm32NativeEngine::on_code_hook(uc_engine* uc, uint64_t address, uint32_t /*size*/, void* user_data) {
     auto* self = static_cast<Arm32NativeEngine*>(user_data);
-    auto it = self->trampoline_map_.find(static_cast<uint32_t>(address));
-    if (it == self->trampoline_map_.end()) {
+    uint32_t addr = static_cast<uint32_t>(address);
+    if (addr < NATIVE_TRAMPOLINE_BASE || addr >= self->next_trampoline_addr_) {
+        return;
+    }
+    if (((addr - NATIVE_TRAMPOLINE_BASE) & 7) != 0) {
+        return;
+    }
+    uint32_t idx = (addr - NATIVE_TRAMPOLINE_BASE) >> 3;
+    if (idx >= self->trampolines_.size()) {
+        return;
+    }
+    const auto& entry = self->trampolines_[idx];
+    if (!entry.has_hook) {
         return;
     }
 
@@ -625,7 +795,23 @@ void Arm32NativeEngine::on_code_hook(uc_engine* uc, uint64_t address, uint32_t /
     uc_reg_read(uc, UC_ARM_REG_LR, &lr);
     uc_reg_read(uc, UC_ARM_REG_SP, &sp);
 
-    std::vector<uint32_t> args = {r0, r1, r2, r3};
+    if (self->call_depth_ >= self->args_pool_.size()) {
+        self->args_pool_.emplace_back();
+        self->args_pool_.back().reserve(16);
+    }
+    size_t cur_depth = self->call_depth_++;
+    struct DepthGuard {
+        size_t& depth;
+        ~DepthGuard() { depth--; }
+    } guard{self->call_depth_};
+
+    auto& args = self->args_pool_[cur_depth];
+    args.clear();
+    args.push_back(r0);
+    args.push_back(r1);
+    args.push_back(r2);
+    args.push_back(r3);
+
     if (sp >= NATIVE_STACK_BASE && sp <= (NATIVE_STACK_BASE + NATIVE_STACK_SIZE - 32)) {
         uint32_t stack_words[8] = {0};
         if (self->read_memory(sp, stack_words, sizeof(stack_words))) {
@@ -635,11 +821,7 @@ void Arm32NativeEngine::on_code_hook(uc_engine* uc, uint64_t address, uint32_t /
         }
     }
 
-    uint32_t ret_val = 0;
-    auto hook_it = self->host_hooks_.find(it->second);
-    if (hook_it != self->host_hooks_.end()) {
-        ret_val = hook_it->second(args);
-    }
+    uint32_t ret_val = entry.fn(args);
     uc_reg_write(uc, UC_ARM_REG_R0, &ret_val);
     uc_reg_write(uc, UC_ARM_REG_PC, &lr);
 }
@@ -676,7 +858,14 @@ uint32_t Arm32NativeEngine::call_function(uint32_t target_vaddr, const std::vect
     uc_reg_write(uc_, UC_ARM_REG_LR, &lr);
 
     // 5. Start emulation
+    uint64_t emu_t0 = 0;
+    if (perf_diag_ && perf_diag_->is_enabled()) {
+        emu_t0 = PerfDiagnostics::get_now_us();
+    }
     uc_err err = uc_emu_start(uc_, target_vaddr, 0, timeout_us, 0);
+    if (perf_diag_ && perf_diag_->is_enabled() && emu_t0 > 0) {
+        perf_diag_->record_emu_start(PerfDiagnostics::get_now_us() - emu_t0);
+    }
     if (err != UC_ERR_OK) {
         uint32_t pc = 0;
         uc_reg_read(uc_, UC_ARM_REG_PC, &pc);

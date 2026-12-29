@@ -30,6 +30,8 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private int frameCount = 0;
     private boolean isStretchMode = false;
 
+    private boolean isDiagActive = false;
+
     // Audio Bridge (MediaPlayer for BGM, SoundPool for SFX)
     private java.io.File vfsFile;
     private java.io.FileInputStream vfsAudioStream;
@@ -47,6 +49,10 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     private native String nativeOnDrawFrame();
     private native void nativeOnTouchEvent(int action, float rawX, float rawY, int pointerId);
     private native void nativeSetStretchMode(boolean stretch);
+    private native void nativeSetTargetFps(int targetFps);
+    private native void nativeSetDiagnosticsEnabled(boolean enabled);
+    private native String nativeGetPerformanceReport();
+    private native void nativeResetPerformanceDiagnostics();
     private native void nativeOnPause();
     private native void nativeOnResume();
     private native void nativeOnDestroy();
@@ -124,6 +130,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         glSurfaceView = new GLSurfaceView(this);
         glSurfaceView.setEGLConfigChooser(8, 8, 8, 8, 16, 0);
         glSurfaceView.setRenderer(this);
+        glSurfaceView.setPreserveEGLContextOnPause(true);
         glSurfaceView.setOnTouchListener(new android.view.View.OnTouchListener() {
             @Override
             public boolean onTouch(android.view.View v, android.view.MotionEvent event) {
@@ -177,7 +184,17 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         overlayTextView.setOnClickListener(new android.view.View.OnClickListener() {
             @Override
             public void onClick(android.view.View v) {
+                isDiagActive = !isDiagActive;
+                nativeSetDiagnosticsEnabled(isDiagActive);
+                overlayTextView.setVisibility(android.view.View.VISIBLE);
+                overlayTextView.setText(isDiagActive ? "Performance Diagnostics: ACTIVE" : "Performance Diagnostics: OFF");
+            }
+        });
+        overlayTextView.setOnLongClickListener(new android.view.View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(android.view.View v) {
                 overlayTextView.setVisibility(android.view.View.GONE);
+                return true;
             }
         });
 
@@ -208,6 +225,14 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
         layout.addView(aspectToggleBtn);
         aspectToggleBtn.bringToFront();
         setContentView(layout);
+        isDiagActive = getIntent().getBooleanExtra("diag", false);
+        if (isDiagActive) {
+            nativeSetDiagnosticsEnabled(true);
+            int targetFps = getIntent().getIntExtra("targetFps", -1);
+            if (targetFps >= 0) {
+                nativeSetTargetFps(targetFps);
+            }
+        }
         hideSystemUI();
     }
 
@@ -306,13 +331,17 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     public synchronized int onPutSoundClip(long clipId, long offset, long length, int type) {
         try {
             if (soundPool != null && vfsFile != null && vfsFile.exists()) {
-                Integer oldSoundId = soundPoolMap.remove(clipId);
-                if (oldSoundId != null) {
-                    soundPool.unload(oldSoundId);
+                if (soundPoolMap.containsKey(clipId)) {
+                    return 0; // Clip already loaded into SoundPool
                 }
-                try (java.io.FileInputStream fis = new java.io.FileInputStream(vfsFile)) {
-                    int soundId = soundPool.load(fis.getFD(), offset, length, 1);
+                if (vfsAudioStream != null) {
+                    int soundId = soundPool.load(vfsAudioStream.getFD(), offset, length, 1);
                     soundPoolMap.put(clipId, soundId);
+                } else {
+                    try (java.io.FileInputStream fis = new java.io.FileInputStream(vfsFile)) {
+                        int soundId = soundPool.load(fis.getFD(), offset, length, 1);
+                        soundPoolMap.put(clipId, soundId);
+                    }
                 }
             }
         } catch (Exception e) {
@@ -407,7 +436,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
     public void onDrawFrame(GL10 gl) {
         frameCount++;
         final String frameStatus = nativeOnDrawFrame();
-        if (frameCount == 180) {
+        if (frameCount == 180 && !isDiagActive) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
@@ -415,7 +444,7 @@ public class MainActivity extends Activity implements GLSurfaceView.Renderer {
                 }
             });
         }
-        if (frameCount <= 5 || frameCount % 60 == 0) {
+        if (frameStatus != null) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {

@@ -134,7 +134,6 @@ size_t VfsAdapter::hook_fread(uint32_t guest_ptr, size_t size, size_t nmemb, uin
     size_t total_bytes = size * nmemb;
     if (total_bytes == 0) return 0;
 
-    std::vector<uint8_t> buf(total_bytes);
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = fp_table_.find(guest_fp);
     if (it == fp_table_.end() || it->second->is_closed) {
@@ -147,13 +146,29 @@ size_t VfsAdapter::hook_fread(uint32_t guest_ptr, size_t size, size_t nmemb, uin
     if (to_read == 0) return 0;
 
     lseek(stream->host_fd, stream->start_offset + stream->cursor, SEEK_SET);
-    ssize_t bytes_read = read(stream->host_fd, buf.data(), to_read);
-    if (bytes_read > 0) {
-        stream->cursor += bytes_read;
-        engine.write_memory(guest_ptr, buf.data(), bytes_read);
-        return (size > 0) ? (static_cast<size_t>(bytes_read) / size) : 0;
+
+    size_t total_transferred = 0;
+    if (to_read <= 4096) {
+        uint8_t stack_buf[4096];
+        ssize_t bytes_read = read(stream->host_fd, stack_buf, to_read);
+        if (bytes_read > 0) {
+            stream->cursor += bytes_read;
+            engine.write_memory(guest_ptr, stack_buf, bytes_read);
+            total_transferred = static_cast<size_t>(bytes_read);
+        }
+    } else {
+        uint8_t chunk[4096];
+        while (total_transferred < to_read) {
+            size_t chunk_req = std::min(sizeof(chunk), to_read - total_transferred);
+            ssize_t bytes_read = read(stream->host_fd, chunk, chunk_req);
+            if (bytes_read <= 0) break;
+            stream->cursor += bytes_read;
+            engine.write_memory(guest_ptr + total_transferred, chunk, bytes_read);
+            total_transferred += static_cast<size_t>(bytes_read);
+            if (static_cast<size_t>(bytes_read) < chunk_req) break;
+        }
     }
-    return 0;
+    return (size > 0) ? (total_transferred / size) : 0;
 }
 
 void VfsAdapter::register_with_engine(Arm32NativeEngine& engine) {
